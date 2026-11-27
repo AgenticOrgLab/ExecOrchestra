@@ -29,6 +29,7 @@ from typing import Optional, Dict, Any, List, Callable, Mapping, Sequence
 
 from pydantic import BaseModel, Field
 from openai import (
+    APIStatusError,
     AsyncOpenAI,
 )
 from loguru import logger
@@ -236,6 +237,7 @@ def _transport_audit(
     provenance_hashes: List[str],
     retry_responsibilities: List[str],
     response_received: bool,
+    attempt_records: list[dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     passed = (
         0 <= len(request_hashes) <= 3
@@ -245,7 +247,7 @@ def _transport_audit(
         and len(retry_responsibilities) == max(0, len(request_hashes) - 1)
         and all(item == "infrastructure" for item in retry_responsibilities)
     )
-    return {
+    audit = {
         "status": "checked",
         "passed": passed,
         "protocol": TRANSPORT_RETRY_PROTOCOL,
@@ -255,6 +257,36 @@ def _transport_audit(
         "retry_responsibilities": list(retry_responsibilities),
         "response_received": bool(response_received),
     }
+    if attempt_records is not None:
+        audit["attempts"] = list(attempt_records)
+    return audit
+
+
+def _provider_failure_details(error: BaseException) -> dict[str, Any]:
+    """Project structured SDK errors without copying provider text or bodies."""
+    current: BaseException | None = error
+    for _ in range(5):
+        if current is None:
+            break
+        if isinstance(current, APIStatusError):
+            details: dict[str, Any] = {"http_status": current.status_code}
+            code = current.code
+            body = current.body
+            if isinstance(body, Mapping):
+                body = body.get("error", body)
+                if isinstance(body, Mapping):
+                    code = body.get("code") or code
+            if isinstance(code, str):
+                code = code.strip().lower()
+                if code in {
+                    "content_filter", "content_policy_violation",
+                    "context_length_exceeded", "context_window_exceeded",
+                    "insufficient_quota", "rate_limit_exceeded",
+                }:
+                    details["provider_error_code"] = code
+            return details
+        current = current.__cause__ or current.__context__
+    return {}
 
 
 def _failure_record(
@@ -369,6 +401,7 @@ async def _request_with_transport_retry(
     model_payload_guard: Optional[Callable[[Dict[str, Any]], Any]] = None,
     cost_ledger: Optional[RunCostLedger] = None,
     accounting_context: Optional[ModelCallContext] = None,
+    record_attempts: bool = False,
 ) -> tuple[Any, Dict[str, Any]]:
     """Issue one immutable model request with transport-only retries.
 
@@ -383,6 +416,7 @@ async def _request_with_transport_retry(
     request_hashes: List[str] = []
     provenance_hashes: List[str] = []
     retry_responsibilities: List[str] = []
+    attempt_records: list[dict[str, Any]] | None = [] if record_attempts else None
     attempts = max(1, min(3, int(max_attempts or 1)))
 
     for attempt in range(1, attempts + 1):
@@ -394,6 +428,7 @@ async def _request_with_transport_retry(
                 provenance_hashes=provenance_hashes,
                 retry_responsibilities=retry_responsibilities,
                 response_received=False,
+                attempt_records=attempt_records,
             )
             failure = _failure_record(
                 failure_stage="downstream_model_request",
@@ -420,6 +455,7 @@ async def _request_with_transport_retry(
                 provenance_hashes=provenance_hashes,
                 retry_responsibilities=retry_responsibilities,
                 response_received=False,
+                attempt_records=attempt_records,
             )
             failure = _failure_record(
                 failure_stage="model_payload_guard",
@@ -438,6 +474,7 @@ async def _request_with_transport_retry(
         )
         if provenance_hash:
             provenance_hashes.append(provenance_hash)
+        attempt_started = time.perf_counter() if record_attempts else 0.0
         try:
             # Do not use the compatibility helper here: that helper can issue a
             # second, modified request after a provider capability rejection.
@@ -460,6 +497,15 @@ async def _request_with_transport_retry(
             else:
                 retryable, failure_type = _retryable_transport_exception(exc)
                 explicit_responsibility = None
+            if attempt_records is not None:
+                attempt_records.append({
+                    "attempt_no": attempt,
+                    "latency_ms": (time.perf_counter() - attempt_started) * 1000,
+                    "response_received": False,
+                    "failure_type": failure_type,
+                    "error_type": type(exc).__name__,
+                    **_provider_failure_details(exc),
+                })
             # An attempt deadline means the provider may still have consumed
             # the complete request and its billing is unknown.  Repeating the
             # identical long-running request hides the structured failure from
@@ -495,6 +541,7 @@ async def _request_with_transport_retry(
                 provenance_hashes=provenance_hashes,
                 retry_responsibilities=retry_responsibilities,
                 response_received=False,
+                attempt_records=attempt_records,
             )
             failure = _failure_record(
                 failure_stage="downstream_model_transport",
@@ -530,11 +577,18 @@ async def _request_with_transport_retry(
                 secondary_audit_failures=secondary_audit_failures,
             ) from exc
 
+        if attempt_records is not None:
+            attempt_records.append({
+                "attempt_no": attempt,
+                "latency_ms": (time.perf_counter() - attempt_started) * 1000,
+                "response_received": True,
+            })
         return response, _transport_audit(
             request_hashes=request_hashes,
             provenance_hashes=provenance_hashes,
             retry_responsibilities=retry_responsibilities,
             response_received=True,
+            attempt_records=attempt_records,
         )
 
     raise AssertionError("transport retry loop must return or raise")
@@ -2763,6 +2817,37 @@ class HostPythonExecutor(BaseExecutor):
 # SmartExecutor (GENERATIVE_MODE)
 # ─────────────────────────────────────────────
 
+def _model_response_details(
+    finish_reason: str | None, usage: Any, output_characters: int,
+) -> dict[str, Any]:
+    """Keep observed metadata even when a response cannot be used."""
+    reason = None
+    if isinstance(finish_reason, str) and finish_reason:
+        reason = finish_reason if finish_reason in {
+            "stop", "length", "tool_calls", "content_filter", "function_call",
+        } else "other"
+    try:
+        observed_usage = {
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "cached_tokens": getattr(
+                getattr(usage, "prompt_tokens_details", None), "cached_tokens", None,
+            ),
+        }
+    except Exception:
+        # A malformed usage object may itself have caused response processing to fail.
+        observed_usage = {}
+    counts = {
+        key: value for key, value in observed_usage.items()
+        if type(value) is int and value >= 0
+    }
+    return {
+        "finish_reason": reason,
+        "token_usage": counts or None,
+        "output_characters": output_characters,
+    }
+
+
 class SmartExecutor(BaseExecutor):
     """
     Invokes an LLM endpoint with:
@@ -3011,6 +3096,7 @@ class SmartExecutor(BaseExecutor):
                 model_payload_guard=kwargs.get("model_payload_guard"),
                 cost_ledger=cost_ledger,
                 accounting_context=accounting_context,
+                record_attempts=True,
             )
         except _TransportRequestFailure as exc:
             failure = exc.failure
@@ -3044,6 +3130,7 @@ class SmartExecutor(BaseExecutor):
 
         pieces: list[str] = []
         token_usage: Dict[str, Any] = {}
+        observed_usage = None
         finish_reason = None
         try:
             if use_stream:
@@ -3060,6 +3147,7 @@ class SmartExecutor(BaseExecutor):
                     if chunk.choices and chunk.choices[0].finish_reason:
                         finish_reason = chunk.choices[0].finish_reason
                     if hasattr(chunk, "usage") and chunk.usage:
+                        observed_usage = chunk.usage
                         token_usage = {
                             "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0),
                             "completion_tokens": getattr(chunk.usage, "completion_tokens", 0),
@@ -3075,6 +3163,7 @@ class SmartExecutor(BaseExecutor):
                 pieces.append(response.choices[0].message.content or "")
                 finish_reason = response.choices[0].finish_reason
                 if response.usage:
+                    observed_usage = response.usage
                     token_usage = {
                         "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
                         "completion_tokens": getattr(response.usage, "completion_tokens", 0),
@@ -3087,6 +3176,13 @@ class SmartExecutor(BaseExecutor):
         except Exception as exc:
             # A response object was already returned.  Even if a stream later
             # fails, fixed-pass execution never sends another semantic request.
+            transport_audit["response_details"] = {
+                **_model_response_details(
+                    finish_reason, observed_usage,
+                    sum(len(piece) for piece in pieces if isinstance(piece, str)),
+                ),
+                "error_type": type(exc).__name__,
+            }
             request_hash = transport_audit["request_hashes"][0]
             failure = _failure_record(
                 failure_stage="downstream_model_response",
@@ -3120,6 +3216,9 @@ class SmartExecutor(BaseExecutor):
             )
 
         raw = "".join(pieces)
+        transport_audit["response_details"] = _model_response_details(
+            finish_reason, observed_usage, len(raw),
+        )
         clean = (
             self._clean_output(raw, artifact_type)
             if allow_semantic_normalization
