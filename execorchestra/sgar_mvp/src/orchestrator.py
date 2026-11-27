@@ -20,7 +20,9 @@ import random
 import asyncio
 import ast
 import copy
+import io
 import shutil
+import tokenize
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -17061,12 +17063,90 @@ class DAGOrchestrator:
             (r"\breplace\s+with\s+(?:the\s+)?(?:actual|real|your)\b", "replacement placeholder instruction"),
             (r"\bN/A\s+placeholder\b", "N/A placeholder"),
         ]
-        if artifact_type == "code":
-            patterns.append((r"(?im)^\s*#?\s*TODO\b", "TODO placeholder in code"))
         for pattern, reason in patterns:
             if re.search(pattern, text, flags=re.IGNORECASE):
                 return reason
+        if artifact_type == "code" and self._has_python_todo_stub(text):
+            return "TODO placeholder in code"
         return None
+
+    @staticmethod
+    def _has_python_todo_stub(text: str) -> bool:
+        """Detect TODO markers that stand in for a Python implementation."""
+        if not re.search(r"(?im)^[ \t]*#?[ \t]*TODO\b", text):
+            return False
+        source = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = source.split("\n")
+        try:
+            tree = ast.parse(source)
+            comments = {
+                token.start[0]: token
+                for token in tokenize.generate_tokens(io.StringIO(source).readline)
+                if token.type == tokenize.COMMENT
+                and not token.line[: token.start[1]].strip()
+            }
+        except (SyntaxError, tokenize.TokenError):
+            # Artifact format validation reports invalid Python before this check.
+            return False
+
+        todo_comment = re.compile(r"#[ \t]*TODO\b", re.IGNORECASE)
+        if not tree.body:
+            return any(todo_comment.match(token.string) for token in comments.values())
+
+        stub_comment = re.compile(
+            r"#[ \t]*TODO\b[ \t]*:?[ \t]*(?:$|implement\b|fill[ \t]+in\b|"
+            r"your[ \t]+code[ \t]+here\b|\u5f85\u5b9e\u73b0|\u5b9e\u73b0)",
+            re.IGNORECASE,
+        )
+
+        def is_stub_statement(statement: ast.stmt) -> bool:
+            if isinstance(statement, ast.Pass):
+                return True
+            if isinstance(statement, ast.Expr):
+                return isinstance(statement.value, ast.Constant) and statement.value.value is Ellipsis
+            if isinstance(statement, ast.Raise):
+                exception = statement.exc
+                if isinstance(exception, ast.Call):
+                    exception = exception.func
+                return isinstance(exception, ast.Name) and exception.id == "NotImplementedError"
+            return False
+
+        declarations = {"abstractmethod", "abstractproperty", "overload"}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Name)
+                and node.value.id.casefold() == "todo"
+                and re.match(r"TODO\b", lines[node.value.lineno - 1].lstrip(), re.IGNORECASE)
+            ):
+                return True
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if any(
+                (isinstance(decorator, ast.Name) and decorator.id in declarations)
+                or (isinstance(decorator, ast.Attribute) and decorator.attr in declarations)
+                for decorator in node.decorator_list
+            ):
+                continue
+            statements = node.body
+            if ast.get_docstring(node, clean=False) is not None:
+                statements = statements[1:]
+            if not statements or not all(map(is_stub_statement, statements)):
+                continue
+
+            # Only consider comments beside the stub at the same indentation.
+            # This keeps comments from signatures and neighboring scopes separate.
+            for statement in node.body:
+                for row, step in ((statement.lineno - 1, -1), (statement.end_lineno + 1, 1)):
+                    while node.lineno < row <= len(lines):
+                        comment = comments.get(row)
+                        if comment is not None and comment.start[1] == statement.col_offset:
+                            if stub_comment.match(comment.string):
+                                return True
+                        elif lines[row - 1].strip():
+                            break
+                        row += step
+        return False
 
     def _is_evaluator_scope_warning(
         self,
