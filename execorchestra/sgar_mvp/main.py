@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import uuid
 import time
+from operator import contains, eq
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -217,65 +218,63 @@ DEFAULT_USER_QUERY = (
 )
 
 
+_PORTABLE_ARTIFACT_TYPES_BY_EXTENSION = {
+    ".csv": "csv",
+    ".json": "json",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".txt": "plaintext",
+    ".xlsx": "xlsx",
+    ".xls": "xls",
+    ".docx": "docx",
+    ".doc": "doc",
+    ".pptx": "pptx",
+    ".ppt": "ppt",
+    ".pdf": "pdf",
+    ".mp3": "audio",
+    ".wav": "audio",
+    ".m4a": "audio",
+    ".flac": "audio",
+    ".ogg": "audio",
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".webp": "image",
+    ".v": "code",
+    ".vo": "file",
+    ".py": "code",
+    ".js": "code",
+    ".ts": "code",
+}
+
+# The first matching rule wins when a media type matches multiple patterns.
+_PORTABLE_ARTIFACT_MEDIA_RULES = (
+    (contains, "csv", "csv"),
+    (contains, "json", "json"),
+    (contains, "markdown", "markdown"),
+    (str.startswith, "text/", "plaintext"),
+    (str.startswith, "audio/", "audio"),
+    (str.startswith, "image/", "image"),
+    (eq, "application/pdf", "pdf"),
+    (contains, "spreadsheet", "xlsx"),
+    (contains, "excel", "xlsx"),
+    (contains, "wordprocessing", "docx"),
+    (contains, "msword", "doc"),
+    (contains, "presentation", "pptx"),
+    (contains, "powerpoint", "ppt"),
+)
+
+
 def _portable_artifact_type(*, extension: str, media_type: str, path_kind: str) -> str:
     if path_kind == "directory":
         return "directory"
     normalized_extension = str(extension or "").strip().lower()
-    by_extension = {
-        ".csv": "csv",
-        ".json": "json",
-        ".md": "markdown",
-        ".markdown": "markdown",
-        ".txt": "plaintext",
-        ".xlsx": "xlsx",
-        ".xls": "xls",
-        ".docx": "docx",
-        ".doc": "doc",
-        ".pptx": "pptx",
-        ".ppt": "ppt",
-        ".pdf": "pdf",
-        ".mp3": "audio",
-        ".wav": "audio",
-        ".m4a": "audio",
-        ".flac": "audio",
-        ".ogg": "audio",
-        ".png": "image",
-        ".jpg": "image",
-        ".jpeg": "image",
-        ".webp": "image",
-        ".v": "code",
-        ".vo": "file",
-        ".py": "code",
-        ".js": "code",
-        ".ts": "code",
-    }
-    if normalized_extension in by_extension:
-        return by_extension[normalized_extension]
+    if normalized_extension in _PORTABLE_ARTIFACT_TYPES_BY_EXTENSION:
+        return _PORTABLE_ARTIFACT_TYPES_BY_EXTENSION[normalized_extension]
     normalized_media = str(media_type or "").strip().lower()
-    if "csv" in normalized_media:
-        return "csv"
-    if "json" in normalized_media:
-        return "json"
-    if "markdown" in normalized_media:
-        return "markdown"
-    if normalized_media.startswith("text/"):
-        return "plaintext"
-    if normalized_media.startswith("audio/"):
-        return "audio"
-    if normalized_media.startswith("image/"):
-        return "image"
-    if normalized_media == "application/pdf":
-        return "pdf"
-    if "spreadsheet" in normalized_media or "excel" in normalized_media:
-        return "xlsx"
-    if "wordprocessing" in normalized_media:
-        return "docx"
-    if "msword" in normalized_media:
-        return "doc"
-    if "presentation" in normalized_media:
-        return "pptx"
-    if "powerpoint" in normalized_media:
-        return "ppt"
+    for matches, pattern, artifact_type in _PORTABLE_ARTIFACT_MEDIA_RULES:
+        if matches(normalized_media, pattern):
+            return artifact_type
     return "file"
 
 
