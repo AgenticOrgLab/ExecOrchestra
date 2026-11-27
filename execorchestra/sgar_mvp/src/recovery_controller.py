@@ -529,14 +529,18 @@ class RecoveryController:
         self.execution_port = execution_port
         self.full_generation_port = full_generation_port
         self.temporary_tool_port = temporary_tool_port
-        if (
-            self.policy.sealed_runtime_mode == "legacy_extended"
-            and self.full_generation_port is None
-        ):
+        if self._full_generation_enabled and self.full_generation_port is None:
             raise RecoveryControllerError("legacy_full_generation_port_missing")
         self._condition = threading.Condition(threading.RLock())
         self._cache: dict[str, RecoveryTerminalResult] = {}
         self._inflight: set[str] = set()
+
+    @property
+    def _full_generation_enabled(self) -> bool:
+        return (
+            self.policy.sealed_runtime_mode == "legacy_extended"
+            and self.policy.max_full_generation_calls > 0
+        )
 
     async def execute_subtask(
         self,
@@ -707,27 +711,22 @@ class RecoveryController:
                     plan_revision=initial.plan_revision.plan_revision,
                 )
                 compiler_failure_hashes.append(message_hash)
+                use_full_generation = (
+                    responsibility == "research"
+                    and code != "required_input_missing"
+                    and self._full_generation_enabled
+                )
                 self._event(
                     "recovery_decision",
                     {
-                        "decision": (
-                            "full_generation"
-                            if responsibility == "research"
-                            and code != "required_input_missing"
-                            and self.policy.sealed_runtime_mode == "legacy_extended"
-                            else "terminal"
-                        ),
+                        "decision": "full_generation" if use_full_generation else "terminal",
                         "responsibility": responsibility,
                         "failure_stage": stage,
                         "failure_code": code,
                         "plan_artifact_sha256": initial.artifact_sha256,
                     },
                 )
-                if (
-                    responsibility == "research"
-                    and code != "required_input_missing"
-                    and self.policy.sealed_runtime_mode == "legacy_extended"
-                ):
+                if use_full_generation:
                     return await self._full_generate(
                         operation_ref=operation_ref,
                         initial_artifact=initial,
@@ -1114,7 +1113,7 @@ class RecoveryController:
                         recovery_outcome="plan_adaptation_succeeded",
                     )
 
-            if self.policy.sealed_runtime_mode == "strict_plan_only":
+            if not self._full_generation_enabled:
                 responsibility = _execution_responsibility(execution_result)
                 return self._terminal(
                     status=(
@@ -1342,8 +1341,10 @@ class RecoveryController:
         progress: dict[str, int],
         primary_failure: TerminalFailureEnvelope | None,
     ) -> RecoveryTerminalResult:
-        if self.policy.sealed_runtime_mode != "legacy_extended":
-            raise RecoveryControllerError("formal_full_generation_forbidden")
+        if not self._full_generation_enabled:
+            if self.policy.sealed_runtime_mode == "strict_plan_only":
+                raise RecoveryControllerError("formal_full_generation_forbidden")
+            raise RecoveryControllerError("legacy_full_generation_disabled")
         if self.full_generation_port is None:
             raise RecoveryControllerError("legacy_full_generation_port_missing")
         recovery_identity_sha256 = subtask_revision_identity_sha256(
