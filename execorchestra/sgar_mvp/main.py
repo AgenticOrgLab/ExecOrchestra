@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import uuid
 import time
+from dataclasses import dataclass
 from operator import contains, eq
 from pathlib import Path
 from typing import Any, Mapping
@@ -3269,7 +3270,26 @@ def _configured_pricing_refs(
     return refs
 
 
-@bound_pipeline
+@dataclass(frozen=True, kw_only=True, repr=False)
+class _PipelineInvocation:
+    """Prepared inputs and run options shared by the CLI and Python entry point."""
+
+    config: dict
+    user_query: str
+    output_dir: str
+    report_path: str
+    query_diagnostics: dict | None = None
+    task_invocation: PreparedTaskInvocation | None = None
+    network_policy_mode: str = "disabled"
+    run_id: str | None = None
+    planner_variant: str = "resource_aware"
+    runtime_authority: str = "git"
+    max_generation_requests: int | None = None
+    max_embedding_requests: int | None = None
+    require_final_delivery: bool = True
+    method_deadline_monotonic: float | None = None
+
+
 async def run_pipeline(
     config: dict,
     user_query: str,
@@ -3289,9 +3309,42 @@ async def run_pipeline(
     require_final_delivery: bool = True,
     method_deadline_monotonic: float | None = None,
 ) -> str:
+    """Run a pipeline using the existing Python calling convention."""
+    return await _run_pipeline(
+        _PipelineInvocation(
+            config=config,
+            user_query=user_query,
+            output_dir=output_dir,
+            report_path=report_path,
+            query_diagnostics=query_diagnostics,
+            task_invocation=task_invocation,
+            network_policy_mode=network_policy_mode,
+            run_id=run_id,
+            planner_variant=planner_variant,
+            runtime_authority=runtime_authority,
+            max_generation_requests=max_generation_requests,
+            max_embedding_requests=max_embedding_requests,
+            require_final_delivery=require_final_delivery,
+            method_deadline_monotonic=method_deadline_monotonic,
+        ),
+        execution_substrate=execution_substrate,
+        execution_substrate_mode=execution_substrate_mode,
+    )
+
+
+@bound_pipeline
+async def _run_pipeline(
+    invocation: _PipelineInvocation,
+    *,
+    execution_substrate: object | None = None,
+    execution_substrate_mode: str = "default",
+) -> str:
     """Initialize accounting before paid work and finalize it on every exit."""
 
-    prepare_retrieval_environment(runtime_authority)
+    config = invocation.config
+    output_dir = invocation.output_dir
+    report_path = invocation.report_path
+    prepare_retrieval_environment(invocation.runtime_authority)
     llm_settings = dict(config.get("llm_settings", {}) or {})
     evaluation_mode = normalize_evaluation_mode(
         llm_settings.get("evaluation_mode")
@@ -3333,8 +3386,8 @@ async def run_pipeline(
         catalog=catalog,
         policy=policy,
         output_dir=output_dir,
-        run_id=run_id,
-        max_generation_requests=max_generation_requests,
+        run_id=invocation.run_id,
+        max_generation_requests=invocation.max_generation_requests,
     )
     try:
         execution_ledger = RunExecutionLedger(
@@ -3374,16 +3427,19 @@ async def run_pipeline(
         raise
     try:
         request_budget = ModelRequestBudget(
-            deadline_monotonic=method_deadline_monotonic,
+            deadline_monotonic=invocation.method_deadline_monotonic,
         )
         _atomic_write_json(
             os.path.join(output_dir, "model_request_budget.json"), request_budget.record(),
         )
-        with model_request_budget(request_budget), embedding_request_budget(max_embedding_requests) as embedding_budget:
+        with (
+            model_request_budget(request_budget),
+            embedding_request_budget(invocation.max_embedding_requests) as embedding_budget,
+        ):
             try:
                 result = await _run_pipeline_with_cost_ledger(
                     config,
-                    user_query,
+                    invocation.user_query,
                     output_dir,
                     report_path,
                     cost_ledger,
@@ -3395,14 +3451,14 @@ async def run_pipeline(
                     artifact_store,
                     context_commit_store,
                     system_role_probe_audit=system_role_probe_audit,
-                    query_diagnostics=query_diagnostics,
-                    task_invocation=task_invocation,
-                    network_policy_mode=network_policy_mode,
-                    planner_variant=planner_variant,
-                    runtime_authority=runtime_authority,
+                    query_diagnostics=invocation.query_diagnostics,
+                    task_invocation=invocation.task_invocation,
+                    network_policy_mode=invocation.network_policy_mode,
+                    planner_variant=invocation.planner_variant,
+                    runtime_authority=invocation.runtime_authority,
                     execution_substrate=execution_substrate,
                     execution_substrate_mode=execution_substrate_mode,
-                    require_final_delivery=require_final_delivery,
+                    require_final_delivery=invocation.require_final_delivery,
                 )
             finally:
                 _atomic_write_json(
@@ -4008,21 +4064,23 @@ def main():
     try:
         manifest_store.update_phase("pipeline", "running")
         pipeline_status = asyncio.run(
-            run_pipeline(
-                config,
-                user_query,
-                output_dir,
-                report_path,
-                query_diagnostics=query_diagnostics,
-                task_invocation=prepared_invocation,
-                network_policy_mode=args.network_policy,
-                run_id=workspace.run_id,
-                planner_variant=args.planner_variant,
-                runtime_authority=args.runtime_authority,
-                max_generation_requests=args.max_generation_requests,
-                method_deadline_monotonic=(
-                    time.monotonic() + args.deadline_sec
-                    if args.deadline_sec is not None else None
+            _run_pipeline(
+                _PipelineInvocation(
+                    config=config,
+                    user_query=user_query,
+                    output_dir=output_dir,
+                    report_path=report_path,
+                    query_diagnostics=query_diagnostics,
+                    task_invocation=prepared_invocation,
+                    network_policy_mode=args.network_policy,
+                    run_id=workspace.run_id,
+                    planner_variant=args.planner_variant,
+                    runtime_authority=args.runtime_authority,
+                    max_generation_requests=args.max_generation_requests,
+                    method_deadline_monotonic=(
+                        time.monotonic() + args.deadline_sec
+                        if args.deadline_sec is not None else None
+                    ),
                 ),
             )
         )
