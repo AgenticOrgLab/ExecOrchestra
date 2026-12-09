@@ -66,6 +66,16 @@ class EmbeddingRequestBudget:
         ):
             raise ValueError("max_embedding_requests_invalid")
 
+    def remaining(self) -> int | None:
+        """Return a capacity snapshot, or None when there is no request cap.
+
+        Only authorize() claims a request before transport.
+        """
+        with self._lock:
+            if self.max_requests is None:
+                return None
+            return max(0, self.max_requests - self.started_request_count)
+
     def authorize(self, *, model_id: str, input_count: int) -> None:
         if type(input_count) is not int or input_count < 1:
             raise ValueError("embedding_request_input_count_invalid")
