@@ -11,6 +11,7 @@ from sgar_mvp.src.control_role_policy import (
     load_control_model_profile,
 )
 from sgar_mvp.src.retrieval_policy import load_retrieval_policy
+from sgar_mvp.src.runtime_bootstrap import parse_local_runtime_config
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,13 @@ PROFILE_PATH = ROOT / "sgar_mvp/config/model_profile.json"
 POLICY_PATH = ROOT / "sgar_mvp/config/control_role_policy.json"
 RETRIEVAL_PATH = ROOT / "sgar_mvp/config/retrieval_policy.json"
 CONFIG_PATH = ROOT / "sgar_mvp/config.json"
+
+
+def _read(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8-sig")
+    if path == CONFIG_PATH:
+        return parse_local_runtime_config(text)
+    return json.loads(text)
 
 
 def _write(path: Path, payload: object) -> None:
@@ -42,7 +50,7 @@ def projected_payloads() -> dict[Path, dict]:
             "temperature": profiler.temperature,
         }
     )
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+    config = _read(CONFIG_PATH)
     planner = profile.for_role("planner")
     config["llm_settings"]["model"] = planner.api_model_id
     config["llm_settings"]["system_model_chain"] = [planner.api_model_id]
@@ -65,7 +73,7 @@ def main() -> int:
     mismatches = [
         str(path.relative_to(ROOT))
         for path, payload in expected.items()
-        if json.loads(path.read_text(encoding="utf-8-sig")) != payload
+        if _read(path) != payload
     ]
     if args.check:
         if mismatches:

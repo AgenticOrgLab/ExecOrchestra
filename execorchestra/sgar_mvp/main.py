@@ -47,7 +47,11 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from sgar_mvp.src import terminal_progress
-from sgar_mvp.src.runtime_bootstrap import configure_runtime, prepare_retrieval_environment
+from sgar_mvp.src.runtime_bootstrap import (
+    configure_runtime,
+    parse_local_runtime_config,
+    prepare_retrieval_environment,
+)
 from sgar_mvp.src.model_request_budget import ModelRequestBudget, model_request_budget
 from sgar_mvp.src.runtime_abstraction import bound_pipeline
 from sgar_mvp.src.schema import (
@@ -676,7 +680,7 @@ def load_config(path: str = "config.json", *, resolve_secrets: bool = True) -> d
         logger.warning("Config not found at configured locator.")
         return None
     with open(full, "r", encoding="utf-8") as f:
-        config = json.load(f)
+        config = parse_local_runtime_config(f.read())
 
     # Keep secrets out of config.json: explicit environment variables or the
     # project-root .env file always override a legacy literal llm_key.

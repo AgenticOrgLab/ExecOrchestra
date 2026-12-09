@@ -8,15 +8,42 @@ from __future__ import annotations
 from .direct_network import configure_direct_network
 
 import argparse
+import json
 import logging
 import os
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
 
 class RuntimeBootstrapError(ValueError):
     pass
+
+
+def parse_local_runtime_config(text: str) -> Any:
+    """Preserve budget overrides that cannot round-trip through a float."""
+    config = json.loads(text)
+    if not isinstance(config, dict):
+        return config
+    llm_settings = config.get("llm_settings")
+    if not isinstance(llm_settings, dict):
+        return config
+    cost_control = llm_settings.get("cost_control")
+    if not isinstance(cost_control, dict):
+        return config
+    float_fields = [
+        field for field in ("warning_usd", "limit_usd")
+        if isinstance(cost_control.get(field), float)
+    ]
+    if float_fields:
+        exact = json.loads(text, parse_float=Decimal)["llm_settings"]["cost_control"]
+        for field in float_fields:
+            value = exact[field]
+            if isinstance(value, Decimal) and value != Decimal(str(cost_control[field])):
+                # Decimal strings also preserve precision when the profile rewrites the file.
+                cost_control[field] = str(value)
+    return config
 
 
 def prepare_retrieval_environment(runtime_authority: str) -> tuple[str, ...]:
