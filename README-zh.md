@@ -110,6 +110,8 @@ python -m scripts.download_embedding --tokenizer-only
 
 ### 🔑 配置
 
+运行、评估、恢复和策略路径的字段说明见[中文配置参考](execorchestra/docs/CONFIGURATION-zh.md)。
+
 1. **填写 API 地址与密钥**
 
    编辑 `ExecOrchestra/execorchestra/.env`，将以下值替换为自己的配置。文件内已按必填项和可选项分组添加注释。
