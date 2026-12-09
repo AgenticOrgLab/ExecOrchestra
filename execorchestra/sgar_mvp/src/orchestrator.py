@@ -17073,9 +17073,11 @@ class DAGOrchestrator:
     @staticmethod
     def _has_python_todo_stub(text: str) -> bool:
         """Detect TODO markers that stand in for a Python implementation."""
-        if not re.search(r"(?im)^[ \t]*#?[ \t]*TODO\b", text):
-            return False
         source = text.replace("\r\n", "\n").replace("\r", "\n")
+        chinese_marker = r"(?:待实现|占位符)(?=[ \t]*(?:[:：]|$))"
+        comment_marker = rf"#[ \t]*(?:TODO\b|{chinese_marker})"
+        if not re.search(rf"(?im)^[ \t]*(?:TODO\b|{comment_marker})", source):
+            return False
         lines = source.split("\n")
         try:
             tree = ast.parse(source)
@@ -17089,13 +17091,16 @@ class DAGOrchestrator:
             # Artifact format validation reports invalid Python before this check.
             return False
 
-        todo_comment = re.compile(r"#[ \t]*TODO\b", re.IGNORECASE)
         if not tree.body:
-            return any(todo_comment.match(token.string) for token in comments.values())
+            return any(
+                re.match(comment_marker, token.string, re.IGNORECASE)
+                for token in comments.values()
+            )
 
         stub_comment = re.compile(
-            r"#[ \t]*TODO\b[ \t]*:?[ \t]*(?:$|implement\b|fill[ \t]+in\b|"
-            r"your[ \t]+code[ \t]+here\b|\u5f85\u5b9e\u73b0|\u5b9e\u73b0)",
+            rf"#[ \t]*(?:{chinese_marker}|"
+            r"TODO\b[ \t]*:?[ \t]*(?:$|implement\b|fill[ \t]+in\b|"
+            r"your[ \t]+code[ \t]+here\b|待实现|实现))",
             re.IGNORECASE,
         )
 
