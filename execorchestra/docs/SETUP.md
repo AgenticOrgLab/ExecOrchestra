@@ -56,15 +56,30 @@ prompt bytes, and policy settings define the reference configuration.
 
 ## Preparation outputs
 
-Preparation creates the runtime image lock, current model/tool/agent readiness
-records, control probe receipt, and `Pool/index_meta/`. Task-container tools are
-checked in their benchmark environment. Full-pool readiness stops if a required
-resource is unavailable; `readiness --allow-unavailable` explicitly selects a
-reduced pool.
+`python -m scripts.prepare_release all` runs the stages below in order and stops
+at the first stage error. Use the last `[n/7] Preparing: ...` line to find the
+stage. If the current attempt did not write a report, start with the terminal
+error. Paths are relative to the `execorchestra/` directory.
+
+| Stage | What it checks | Main outputs | Where to look first if it fails |
+| --- | --- | --- | --- |
+| `health` | Probes candidate models for availability and declared capabilities. | `sgar_mvp/runtime_state/model_health_report.json`<br>`sgar_mvp/runtime_state/model_ready_state.json` | Check the failing model or capability in the health report. If the probe cannot start, check the model gateway URL and credentials. |
+| `control` | Probes the configured control roles and validates their structured responses. | `sgar_mvp/runtime_state/control_role_probe_receipt.json` on success. Responses received are saved under `sgar_mvp/runtime_state/control-<timestamp>/responses/`. | Check the failing role in the terminal error, its saved response, and the role's model settings in `sgar_mvp/config/control_role_policy.json`. |
+| `tools` | Smoke-tests tools in the shared runtime. Task-container tools are checked in their benchmark environment. | `sgar_mvp/execution_outputs/tool_smoke/tool_smoke_latest.json` | Look up the tool in the report and check its runtime image or required services. |
+| `agents` | Smoke-tests agent adapters with the probe model `model.gpt_5_6_luna.v1`. | `sgar_mvp/execution_outputs/agent_smoke/agent_smoke_latest.json` | Look up the failing adapter in the report. Check model access if the probe cannot start. |
+| `readiness` | Combines the model, tool, and agent results with the runtime image lock to select usable resources. | `sgar_mvp/runtime_state/preparation_report.json`. On success it also writes `sgar_mvp/config/resource_readiness_rc1.json` and the `effective_combine.json` and `effective_tools.json` catalogs under `Pool/resources/json/`. | Inspect `unavailable_distribution_candidates` in the report and trace exclusions to the relevant probe. If an input file is missing, check the path named in the terminal error. |
+| `index` | Validates the effective catalog against readiness and embeds resource profiles to build the index. | `Pool/index_meta/` and the matching `sgar_mvp/config/retrieval_policy.json` | Check the readiness output for catalog mismatches. For embedding errors, check the endpoint, model ID, and tokenizer in `sgar_mvp/config/embedding_release.json`. |
+| `check` | Verifies that the retrieval inputs agree, locally and without API requests. | `retrieval_identity` in the terminal | Use the error to identify the missing or mismatched input. Check that the index, active policy, and effective catalog match. |
+
+`--allow-unavailable` applies to `readiness`. It lets that stage publish a
+reduced resource pool as long as a usable candidate model remains.
+
+During task execution, the framework saves frozen candidate pools in the run
+directory and records their model liveness evidence hashes in `run_manifest.json`.
 
 If the endpoint, source, resources, or configuration changes, refresh the
-affected checks and rebuild the index. To rebuild, move `Pool/index_meta` to a
-private backup, then repeat `readiness`, `index`, and `check`.
+affected checks and follow [Index lifecycle and rollback](MIGRATION.md#index-lifecycle-and-rollback)
+to back up and rebuild the index with its matching policy.
 
 ## Execution and accounting
 

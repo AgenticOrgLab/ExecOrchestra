@@ -93,6 +93,9 @@ demonstration; inspect `sgar_mvp/runtime_state/preparation_report.json` for ever
 exclusion. For complete-catalog reproduction, omit `--allow-unavailable` and
 resolve each missing resource first.
 
+See [Preparation outputs](SETUP.md#preparation-outputs) for what each stage
+checks, where it saves its results, and where to look if it fails.
+
 With explicit preparation completed, use its verified control receipts instead
 of resending the same preflight requests on every launch:
 
