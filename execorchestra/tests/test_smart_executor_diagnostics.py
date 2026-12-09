@@ -1,8 +1,9 @@
-"""SmartExecutor diagnostics retain the attempt history without changing retries."""
+"""Regression checks for executor diagnostics and structured output delivery."""
 
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -52,7 +53,7 @@ def run_smart(monkeypatch):
         get=lambda _: SimpleNamespace(temperature_ok=None),
     ))
 
-    def execute(*outcomes, streaming=False):
+    def execute(*outcomes, streaming=False, executor_type=executors.SmartExecutor, **options):
         payloads = []
         pending = iter(outcomes)
 
@@ -72,8 +73,10 @@ def run_smart(monkeypatch):
                 timeout_seconds=10,
             ),
         )
-        executor = executors.SmartExecutor(api_key="", transport=transport)
-        result = asyncio.run(executor.execute("Summarize the text", "source", allow_streaming=streaming))
+        executor = executor_type(api_key="", transport=transport)
+        result = asyncio.run(
+            executor.execute("Summarize the text", "source", allow_streaming=streaming, **options)
+        )
         return result, payloads, delays
 
     return execute
@@ -194,3 +197,104 @@ def test_truncation_keeps_usage_and_remains_terminal(run_smart):
         "token_usage": {"prompt_tokens": 8, "completion_tokens": 2},
         "output_characters": len("partial"),
     }
+
+
+OBJECT_SCHEMA = {
+    "type": "object",
+    "properties": {"id": {"type": "integer"}, "note": {"type": "string"}},
+    "required": ["id"],
+    "additionalProperties": False,
+}
+ARRAY_SCHEMA = {"type": "array", "items": OBJECT_SCHEMA}
+NATIVE_SCHEMA = "native_strict_schema"
+LOCAL_SCHEMA = "json_object_local_validator"
+
+
+def _format_enforcement(schema, mode, encoding):
+    contract = {
+        "schema": schema,
+        "selected_enforcement_mode": mode,
+        "serialization_format": encoding,
+        "requirement_sha256": executors.canonical_sha256(schema),
+    }
+    if mode == NATIVE_SCHEMA:
+        projection = executors.project_portable_wire_schema(schema)
+        contract.update(
+            wire_schema=projection.wire_schema,
+            wire_schema_sha256=projection.wire_schema_sha256,
+        )
+    contract["format_contract_sha256"] = executors.canonical_sha256(contract)
+    return contract
+
+
+@pytest.mark.parametrize("executor_type", [executors.SmartExecutor, executors.AgentExecutor])
+@pytest.mark.parametrize(
+    "schema, mode, encoding, content, expected",
+    [
+        pytest.param(
+            OBJECT_SCHEMA, NATIVE_SCHEMA, "json", '{ "id": 7, "note": null }',
+            '{ "id": 7, "note": null }', id="object-bytes",
+        ),
+        pytest.param(
+            ARRAY_SCHEMA, NATIVE_SCHEMA, "json", '{"value": [{"id": 7}]}',
+            '[{"id":7}]', id="wrapped-array",
+        ),
+        pytest.param(
+            ARRAY_SCHEMA, NATIVE_SCHEMA, "json", '[ {"id": 7} ]',
+            '[ {"id": 7} ]', id="bare-array-bytes",
+        ),
+        pytest.param(
+            {"type": "null"}, NATIVE_SCHEMA, "json", '{"value":null}', "null", id="wrapped-null",
+        ),
+        pytest.param(
+            ARRAY_SCHEMA, NATIVE_SCHEMA, "jsonl", '{"value":[{"id":7},{"id":8}]}',
+            '{"id":7}\n{"id":8}\n', id="native-jsonl",
+        ),
+        pytest.param(
+            ARRAY_SCHEMA, LOCAL_SCHEMA, "jsonl", '[{"id":7},{"id":8}]',
+            '{"id":7}\n{"id":8}\n', id="local-jsonl",
+        ),
+    ],
+)
+def test_structured_output_is_parsed_once_and_delivered_unchanged(
+    run_smart, executor_type, schema, mode, encoding, content, expected,
+):
+    with (
+        patch.object(executors, "strict_json_loads", wraps=executors.strict_json_loads) as parse,
+        patch.object(
+            executors, "normalize_portable_wire_instance",
+            wraps=executors.normalize_portable_wire_instance,
+        ) as normalize,
+    ):
+        result, _, _ = run_smart(
+            _completion(content), executor_type=executor_type,
+            artifact_type="json", format_enforcement=_format_enforcement(schema, mode, encoding),
+            allow_semantic_normalization=False, base_model="test-model", agent_card="Return the result.",
+        )
+
+    assert result.is_success
+    assert result.output_data == expected
+    parse.assert_called_once_with(content)
+    assert normalize.call_count == (1 if mode == NATIVE_SCHEMA else 0)
+
+
+@pytest.mark.parametrize(
+    "executor_type, failure_type",
+    [(executors.SmartExecutor, "model_output_schema_invalid"),
+     (executors.AgentExecutor, "agent_output_schema_invalid")],
+)
+@pytest.mark.parametrize(
+    "content, error",
+    [('{"id":', "$:json_parse"), ('{"id":NaN}', "$:json_parse"), ('{"id":"7"}', "$.id:type")],
+)
+def test_structured_output_keeps_parse_and_schema_errors(run_smart, executor_type, failure_type, content, error):
+    result, _, _ = run_smart(
+        _completion(content), executor_type=executor_type, artifact_type="json",
+        format_enforcement=_format_enforcement(OBJECT_SCHEMA, NATIVE_SCHEMA, "json"),
+        allow_semantic_normalization=False, base_model="test-model", agent_card="Return the result.",
+    )
+
+    assert not result.is_success
+    assert result.output_data == ""
+    assert result.error_log == error
+    assert result.cost_metric["failure_type"] == failure_type

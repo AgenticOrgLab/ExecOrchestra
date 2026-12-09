@@ -177,41 +177,34 @@ def _apply_format_enforcement(
     )
 
 
-def _validate_enforced_output(
+def _validate_and_render_enforced_output(
     content: str,
     enforcement: dict[str, Any] | None,
-) -> tuple[bool, str | None]:
+) -> tuple[str | None, str | None]:
+    """Validate the response and prepare its delivery text from one parsed value."""
     if enforcement is None:
-        return True, None
+        return content, None
     try:
         parsed = strict_json_loads(content)
-    except (ValueError, json.JSONDecodeError):
-        return False, "$:json_parse"
-    if str(enforcement.get("selected_enforcement_mode")) == "native_strict_schema":
-        parsed = normalize_portable_wire_instance(parsed, enforcement["schema"])
-    return validate_json_schema_instance(parsed, enforcement["schema"])
+    except ValueError:
+        return None, "$:json_parse"
 
+    schema = enforcement["schema"]
+    native_schema = enforcement["selected_enforcement_mode"] == "native_strict_schema"
+    value = normalize_portable_wire_instance(parsed, schema) if native_schema else parsed
+    valid, reason = validate_json_schema_instance(value, schema)
+    if not valid:
+        return None, reason
 
-def _normalize_enforced_root_value(content: str, enforcement: dict[str, Any] | None) -> str:
-    """Publish the task value, never its provider-only root envelope."""
-    if enforcement is None:
-        return content
     if enforcement.get("serialization_format") == "jsonl":
-        value = strict_json_loads(content)
-        if enforcement["selected_enforcement_mode"] == "native_strict_schema":
-            value = normalize_portable_wire_instance(value, enforcement["schema"])
         from .json_serialization import serialize_json_lines
-        return serialize_json_lines(value, enforcement["schema"])
-    if enforcement["selected_enforcement_mode"] != "native_strict_schema":
-        return content
-    projection = project_portable_wire_schema(enforcement["schema"])
-    if "root_value_enveloped" not in projection.reason_codes:
-        return content
-    parsed = strict_json_loads(content)
-    normalized = normalize_portable_wire_instance(parsed, enforcement["schema"])
-    if normalized == parsed:
-        return content
-    return canonical_json_bytes(normalized).decode("utf-8")
+
+        return serialize_json_lines(value, schema), None
+    if native_schema:
+        projection = project_portable_wire_schema(schema)
+        if "root_value_enveloped" in projection.reason_codes and value != parsed:
+            return canonical_json_bytes(value).decode("utf-8"), None
+    return content, None
 
 
 def _request_hash(payload: Dict[str, Any]) -> str:
@@ -3257,11 +3250,11 @@ class SmartExecutor(BaseExecutor):
                 },
             )
 
-        format_valid, format_reason = _validate_enforced_output(
+        clean, format_reason = _validate_and_render_enforced_output(
             clean,
             format_enforcement,
         )
-        if not format_valid:
+        if clean is None:
             request_hash = transport_audit["request_hashes"][0]
             failure = _failure_record(
                 failure_stage="downstream_model_response",
@@ -3297,7 +3290,6 @@ class SmartExecutor(BaseExecutor):
                 },
             )
 
-        clean = _normalize_enforced_root_value(clean, format_enforcement)
         GLOBAL_CAPABILITY_REGISTRY.record_success(dynamic_model, "text_ok")
         if json_mode_requested:
             GLOBAL_CAPABILITY_REGISTRY.record_success(dynamic_model, "json_mode_ok")
@@ -3789,11 +3781,11 @@ class AgentExecutor(BaseExecutor):
                 },
             )
 
-        format_valid, format_reason = _validate_enforced_output(
+        clean, format_reason = _validate_and_render_enforced_output(
             clean,
             format_enforcement,
         )
-        if not format_valid:
+        if clean is None:
             request_hash = transport_audit["request_hashes"][0]
             failure = _failure_record(
                 failure_stage="downstream_agent_response",
@@ -3830,7 +3822,6 @@ class AgentExecutor(BaseExecutor):
                 },
             )
 
-        clean = _normalize_enforced_root_value(clean, format_enforcement)
         GLOBAL_CAPABILITY_REGISTRY.record_success(str(base_model), "text_ok")
         if json_mode_requested:
             GLOBAL_CAPABILITY_REGISTRY.record_success(str(base_model), "json_mode_ok")
