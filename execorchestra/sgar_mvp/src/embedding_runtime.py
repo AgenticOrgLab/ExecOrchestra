@@ -8,6 +8,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -49,6 +50,9 @@ class EmbeddingRequestLimitError(RetrievalLifecycleError):
         super().__init__(self.failure_code)
 
 
+_TRANSPORT_HISTORY_LIMIT = 1_000
+
+
 @dataclass
 class EmbeddingRequestBudget:
     """Per-run request counter shared by every embedding transport call."""
@@ -57,14 +61,18 @@ class EmbeddingRequestBudget:
     started_request_count: int = 0
     input_count: int = 0
     blocked_request_count: int = 0
-    transports: list[dict[str, Any]] = field(default_factory=list)
+    transports: deque[dict[str, Any]] | list[dict[str, Any]] = field(default_factory=deque)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _omitted_transport_count: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_requests is not None and (
             type(self.max_requests) is not int or self.max_requests < 0
         ):
             raise ValueError("max_embedding_requests_invalid")
+        history = deque(self.transports, maxlen=_TRANSPORT_HISTORY_LIMIT)
+        self._omitted_transport_count = len(self.transports) - len(history)
+        self.transports = history
 
     def remaining(self) -> int | None:
         """Return a capacity snapshot, or None when there is no request cap.
@@ -88,13 +96,14 @@ class EmbeddingRequestBudget:
                 raise EmbeddingRequestLimitError()
             self.started_request_count += 1
             self.input_count += input_count
-            self.transports.append(
-                {
-                    "request_number": self.started_request_count,
-                    "model_id": str(model_id),
-                    "input_count": input_count,
-                }
-            )
+            record = {
+                "request_number": self.started_request_count,
+                "model_id": str(model_id),
+                "input_count": input_count,
+            }
+            if len(self.transports) == _TRANSPORT_HISTORY_LIMIT:
+                self._omitted_transport_count += 1
+            self.transports.append(record)
 
     def summary(self) -> dict[str, Any]:
         with self._lock:
@@ -103,6 +112,7 @@ class EmbeddingRequestBudget:
                 "started_request_count": self.started_request_count,
                 "input_count": self.input_count,
                 "blocked_request_count": self.blocked_request_count,
+                "omitted_transport_count": self._omitted_transport_count,
                 "transports": list(self.transports),
             }
 
