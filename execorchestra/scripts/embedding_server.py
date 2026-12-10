@@ -1,5 +1,12 @@
-"""Local, authenticated embedding endpoint. Model loading occurs only at startup."""
+"""Local, authenticated embedding endpoint. Model loading occurs only at startup.
+
+Set SGAR_EMBEDDING_CACHE_MAX_ENTRIES to opt in to the per-process vector cache.
+The default is 0 (disabled). The maximum is 4096 entries.
+"""
+from array import array
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+from hashlib import sha256
 import hmac
 import os
 from pathlib import Path
@@ -12,6 +19,7 @@ MODEL_ID = 'sgar-embedding-4b'
 REVISION = '5cf2132abc99cad020ac570b19d031efec650f2b'
 DIMENSION = 2560
 MAX_TOKENS = 32768
+MAX_CACHE_ENTRIES = 4096
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = Path(os.environ.get('SGAR_EMBEDDING_MODEL_PATH', str(ROOT / '.cache/embedding-model')))
 state = {}
@@ -24,6 +32,15 @@ async def lifespan(app):
         raise RuntimeError('Use an active Slurm GPU allocation or explicitly set SGAR_EMBEDDING_DEDICATED_GPU=1 on a dedicated GPU server')
     if not os.environ.get('SGAR_EMBEDDING_API_KEY'):
         raise RuntimeError('SGAR_EMBEDDING_API_KEY is required')
+    cache_limit_message = (
+        f'SGAR_EMBEDDING_CACHE_MAX_ENTRIES must be an integer from 0 to {MAX_CACHE_ENTRIES}'
+    )
+    try:
+        cache_capacity = int(os.environ.get('SGAR_EMBEDDING_CACHE_MAX_ENTRIES', '0'))
+    except ValueError as exc:
+        raise RuntimeError(cache_limit_message) from exc
+    if not 0 <= cache_capacity <= MAX_CACHE_ENTRIES:
+        raise RuntimeError(cache_limit_message)
     import torch
     from transformers import AutoModel, AutoTokenizer
     if not torch.cuda.is_available():
@@ -38,7 +55,12 @@ async def lifespan(app):
         dtype=torch.bfloat16, attn_implementation='sdpa').to('cuda').eval()
     if model.config.hidden_size != DIMENSION:
         raise RuntimeError('Unexpected embedding dimension')
-    state.update(model=model, tokenizer=tokenizer)
+    state.update(
+        model=model,
+        tokenizer=tokenizer,
+        embedding_cache=OrderedDict() if cache_capacity else None,
+        embedding_cache_capacity=cache_capacity,
+    )
     try:
         yield
     finally:
@@ -88,17 +110,30 @@ def embeddings(body: EmbeddingRequest, authorization: str = Header(default='')):
         if any(n == 0 or n > MAX_TOKENS for n in counts):
             raise HTTPException(400, 'Each input must contain 1 to 32768 tokens; no silent truncation')
         results = []
+        cache = state.get('embedding_cache')
         # Fixed microbatch of one keeps 32K requests within a bounded memory footprint.
         # The caller already adds query instructions; do not add a second prefix here.
         try:
-            for i in range(len(inputs)):
-                batch = {k: torch.tensor([v[i]], device='cuda') for k, v in tokens.items()}
-                hidden = model(**batch).last_hidden_state
-                vector = functional.normalize(hidden[:, -1, :].float(), p=2, dim=1)
-                if not torch.isfinite(vector).all():
-                    raise HTTPException(500, 'Non-finite embedding')
-                results.append({'object': 'embedding', 'index': i,
-                                'embedding': vector[0].cpu().tolist()})
+            for i, text in enumerate(inputs):
+                cache_key = (
+                    sha256(text.encode('utf-8', errors='surrogatepass')).digest()
+                    if cache is not None else None
+                )
+                if cache is not None and cache_key in cache:
+                    embedding = cache[cache_key].tolist()
+                    cache.move_to_end(cache_key)
+                else:
+                    batch = {k: torch.tensor([v[i]], device='cuda') for k, v in tokens.items()}
+                    hidden = model(**batch).last_hidden_state
+                    vector = functional.normalize(hidden[:, -1, :].float(), p=2, dim=1)
+                    if not torch.isfinite(vector).all():
+                        raise HTTPException(500, 'Non-finite embedding')
+                    embedding = vector[0].cpu().tolist()
+                    if cache is not None:
+                        cache[cache_key] = array('f', embedding)
+                        if len(cache) > state['embedding_cache_capacity']:
+                            cache.popitem(last=False)
+                results.append({'object': 'embedding', 'index': i, 'embedding': embedding})
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             raise HTTPException(503, 'GPU memory exhausted; reduce input length') from None
